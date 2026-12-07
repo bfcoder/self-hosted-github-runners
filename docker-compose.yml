@@ -263,6 +263,7 @@ services:
       TOOL_CACHE_DIRS: /caches/1,/caches/2,/caches/3,/caches/4,/caches/5
       DIND_HOSTS: ${DIND_HOSTS:-tcp://dind-1:2375,tcp://dind-2:2375,tcp://dind-3:2375,tcp://dind-4:2375,tcp://dind-5:2375}
       MAX_AGE_DAYS: ${CACHE_MAX_AGE_DAYS:-14}
+      LEFTOVER_MAX_AGE_HOURS: ${CACHE_LEFTOVER_MAX_AGE_HOURS:-24}
       INTERVAL_SECONDS: ${CACHE_PRUNE_INTERVAL_SECONDS:-604800}
       DRY_RUN: ${CACHE_PRUNE_DRY_RUN:-false}
       PRUNE_DOCKER: ${CACHE_PRUNE_DOCKER:-true}

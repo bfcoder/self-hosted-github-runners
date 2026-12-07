@@ -59,7 +59,7 @@ jobs:
 | `Dockerfile` | Runner image: Ubuntu 24.04, `actions/runner`, Docker CLI, Chrome, hosted-style layout |
 | `entrypoint.sh` | Registers the runner, waits for its daemon, drops root, deregisters on exit |
 | `docker-compose.yml` | Five `runner-N` + `dind-N` pairs, plus the weekly prune |
-| `cleanup.sh` | Age-based prune of tool caches and each daemon's image store |
+| `cleanup.sh` | Age-based prune of tool caches and each daemon's images, containers and volumes |
 | `.env` | Your configuration (gitignored — it holds the PAT) |
 | `.env.example` | Template |
 
@@ -77,10 +77,11 @@ jobs:
 | `FRESH_WORKSPACE` | `true` | Wipe the work tree each start. `false` = incremental checkout, faster but less faithful |
 | `DIND_IMAGE` | `docker:28-dind` | Pinned deliberately; dind major versions change defaults |
 | `RUNNER_VERSION` | *(empty)* | Empty resolves the latest `actions/runner` release at build time |
-| `CACHE_MAX_AGE_DAYS` | `14` | Prune threshold |
+| `CACHE_MAX_AGE_DAYS` | `14` | Prune threshold for toolchains, images and build cache |
+| `CACHE_LEFTOVER_MAX_AGE_HOURS` | `24` | Prune threshold for each daemon's stopped containers and unreferenced volumes; keep it above your longest job |
 | `CACHE_PRUNE_INTERVAL_SECONDS` | `604800` | 7 days; the timer starts when the container starts |
 | `CACHE_PRUNE_DRY_RUN` | `false` | Log what would be deleted, delete nothing |
-| `CACHE_PRUNE_DOCKER` | `true` | Also prune each daemon's image/layer store |
+| `CACHE_PRUNE_DOCKER` | `true` | Also prune each daemon's images, build cache, containers and volumes |
 | `DIND_HOSTS` | `tcp://dind-1..3:2375` | Endpoints the prune talks to |
 
 `GITHUB_PAT` mints a registration token at each start rather than using a
@@ -237,6 +238,12 @@ Everything is age-based, so a running job's working set is never a candidate.
   individual files leaves a half-installed toolchain that fails obscurely later.
 - **Image stores** — `docker image prune` / `builder prune` with
   `--filter until=`, per daemon.
+- **Job leftovers** — each daemon's stopped containers and unreferenced
+  volumes, on the shorter `CACHE_LEFTOVER_MAX_AGE_HOURS`. The runner removes a
+  job's service containers without `-v`, so every database service leaves its
+  anonymous data volume behind; without this they accumulate in `dind-data-N`
+  forever. `docker volume prune` cannot filter by age, so volumes are aged by
+  their `CreatedAt` instead.
 - It uses `mtime`, not `atime`: hosts mounted `noatime`/`relatime` never age
   `atime`, so an `atime` filter can match nothing and let the disk fill.
 
