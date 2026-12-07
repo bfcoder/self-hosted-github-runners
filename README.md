@@ -1,7 +1,9 @@
 # Self-hosted GitHub Actions runners (Docker Compose)
 
-Several GitHub Actions runners in containers, each paired with its own Docker
-daemon so jobs behave the way they do on GitHub-hosted runners.
+Any number of GitHub Actions runners in containers, each paired with its own
+Docker daemon so jobs behave the way they do on GitHub-hosted runners. Set
+`RUNNER_COUNT` in `.env`; copy the directory to run another set for a different
+org.
 
 Runners are **ephemeral**: each container takes exactly one job, deregisters,
 and restarts with a clean work tree.
@@ -37,11 +39,16 @@ actions work.
 
 ```bash
 cp .env.example .env
-# edit .env: set GITHUB_URL and GITHUB_PAT
-docker compose build
-docker compose up -d
-docker compose logs -f runner-1
+# edit .env: set GITHUB_URL, GITHUB_PAT and RUNNER_COUNT
+./compose.sh build
+./compose.sh up -d
+./compose.sh logs -f runner-1
 ```
+
+`compose.sh` writes `docker-compose.yml` with `RUNNER_COUNT` runner/dind pairs
+and then passes its arguments to `docker compose`. Once the file is generated,
+plain `docker compose` works too; you only need `./compose.sh` after changing
+`RUNNER_COUNT`.
 
 The runners appear under **Settings → Actions → Runners** in the org or repo.
 Target them from a workflow with the labels from `RUNNER_LABELS`:
@@ -58,7 +65,8 @@ jobs:
 |---|---|
 | `Dockerfile` | Runner image: Ubuntu 24.04, `actions/runner`, Docker CLI, Chrome, hosted-style layout |
 | `entrypoint.sh` | Registers the runner, waits for its daemon, drops root, deregisters on exit |
-| `docker-compose.yml` | Five `runner-N` + `dind-N` pairs, plus the weekly prune |
+| `compose.sh` | Generates `docker-compose.yml` from `RUNNER_COUNT`, then runs `docker compose` with its arguments |
+| `docker-compose.yml` | Generated (gitignored): `runner-N` + `dind-N` pairs plus the weekly prune. Edit `compose.sh`, not this |
 | `cleanup.sh` | Age-based prune of tool caches and each daemon's images, containers and volumes |
 | `.env` | Your configuration (gitignored — it holds the PAT) |
 | `.env.example` | Template |
@@ -69,7 +77,10 @@ jobs:
 |---|---|---|
 | `GITHUB_URL` | — | `https://github.com/ORG` or `https://github.com/ORG/REPO` |
 | `GITHUB_PAT` | — | Used to mint a fresh registration token on every container start |
-| `GITHUB_URL_N` / `GITHUB_PAT_N` | *(unset)* | Per-runner target for `runner-N`; see *Serving an org and a personal repo* |
+| `RUNNER_COUNT` | `5` | Number of runner/dind pairs; rerun `./compose.sh up -d` after changing it |
+| `COMPOSE_REMOVE_ORPHANS` | `true` | Read by Compose itself: `up` removes runners above `RUNNER_COUNT` when you scale down |
+| `COMPOSE_PROJECT_NAME` | *(directory name)* | Namespaces containers and volumes; see *Runners for more than one org* |
+| `GITHUB_URL_N` / `GITHUB_PAT_N` | *(unset)* | Per-runner target for `runner-N`; see *Runners for more than one org* |
 | `RUNNER_NAME_PREFIX` | `docker-runner` | Runners are named `<prefix>-1`, `<prefix>-2`, … |
 | `RUNNER_LABELS` | `self-hosted,linux,x64,docker` | Must match `runs-on:` |
 | `RUNNER_GROUP` | `Default` | Org runner groups only; not passed for repo targets |
@@ -82,21 +93,63 @@ jobs:
 | `CACHE_PRUNE_INTERVAL_SECONDS` | `604800` | 7 days; the timer starts when the container starts |
 | `CACHE_PRUNE_DRY_RUN` | `false` | Log what would be deleted, delete nothing |
 | `CACHE_PRUNE_DOCKER` | `true` | Also prune each daemon's images, build cache, containers and volumes |
-| `DIND_HOSTS` | `tcp://dind-1..3:2375` | Endpoints the prune talks to |
 
 `GITHUB_PAT` mints a registration token at each start rather than using a
 static one, because registration tokens expire after about an hour and would
 not survive a restart.
 
-## Serving an org and a personal repo
+## Runners for more than one org
 
 A runner registers to exactly one org or one repo. Org runners can't pick up
-jobs from a repo under your personal account, and personal accounts have no
-account-wide runners, so a private personal repo needs runners registered to
-that repo. Split the five runners between targets with per-runner overrides:
+jobs from another org, or from a repo under your personal account (personal
+accounts have no account-wide runners), so each target needs its own runners.
+
+### One directory per target (recommended)
+
+The directory is self-contained, so copy it once per org and give each copy its
+own `.env`:
+
+```bash
+mkdir -p ~/runners/org-a ~/runners/org-b
+for d in org-a org-b; do
+  cp Dockerfile entrypoint.sh memsampler.sh cleanup.sh compose.sh .env.example ~/runners/$d/
+  cp ~/runners/$d/.env.example ~/runners/$d/.env
+done
+# org-a/.env: GITHUB_URL=https://github.com/org-a  RUNNER_COUNT=4  RUNNER_NAME_PREFIX=org-a
+# org-b/.env: GITHUB_URL=https://github.com/org-b  RUNNER_COUNT=2  RUNNER_NAME_PREFIX=org-b
+
+cd ~/runners/org-a && ./compose.sh up -d --build
+cd ~/runners/org-b && ./compose.sh up -d --build
+```
+
+(A `git clone` per directory works just as well and makes updates a
+`git pull`; `.env` and `docker-compose.yml` are gitignored.)
+
+- **Isolation.** Compose names containers and volumes after the project, which
+  defaults to the directory name, so `org-a` and `org-b` share nothing but the
+  image. If two copies could end up with the same directory name, set
+  `COMPOSE_PROJECT_NAME` in each `.env`.
+- **Runner names.** Names only need to be unique within a target, but two
+  copies registered to the *same* org or repo must use different
+  `RUNNER_NAME_PREFIX`es: on startup a runner deletes any existing registration
+  with its name, so they would keep knocking each other offline.
+- **The image is shared.** Every copy tags `github-runner:local`, so building
+  in one copy updates it for all of them; the others pick it up (and recreate
+  their runners, killing in-flight jobs) the next time you run `up` there.
+- **Host resources add up.** `RUNNER_COUNT x RUNNER_MEMORY`, summed over every
+  copy, should fit in host RAM; see *Resource limits*.
+- **PATs.** A fine-grained PAT belongs to one resource owner, so each org (and
+  your personal account) needs its own: *Self-hosted runners* R/W for an org,
+  *Administration* R/W on a repo.
+
+### Per-runner overrides in one directory
+
+For a small split, such as one org plus a single personal repo, individual
+runners can instead point elsewhere with `GITHUB_URL_N` / `GITHUB_PAT_N`:
 
 ```bash
 # .env
+RUNNER_COUNT=5
 GITHUB_URL=https://github.com/my-org        # runners 1-3 (the default)
 GITHUB_PAT=github_pat_org...
 
@@ -106,25 +159,11 @@ GITHUB_URL_5=https://github.com/me/my-repo
 GITHUB_PAT_5=github_pat_me...
 ```
 
-Then `docker compose up -d`. Any `runner-N` without a `GITHUB_URL_N` uses
-`GITHUB_URL`.
-
-- **PATs.** A fine-grained PAT belongs to one resource owner, so the org and
-  your personal repo need one each (*Self-hosted runners* R/W for the org,
-  *Administration* R/W on the repo). A classic PAT with `admin:org` and `repo`
-  works for both and can go in `GITHUB_PAT` alone.
-- **Runner names** only need to be unique within a target, so both sides keep
-  the `docker-runner-N` names.
-- **Labels and `runs-on:`** are unchanged: each repo only ever sees the runners
-  registered to it (or its org).
-- **Isolation.** Each runner has its own daemon and volumes, so org jobs and
-  personal jobs never share a work tree, tool cache or image store.
-- **Moving a runner** to a different target: change `.env` and run
-  `docker compose up -d`. The recreate sends `SIGTERM`, which deregisters it
-  from the old target before it registers with the new one.
-- **More runners for one side.** To keep all five on the org and add more for
-  the repo, add a `runner-6` (see *Add another runner*) and set
-  `GITHUB_URL_6` / `GITHUB_PAT_6`. Mind `RUNNER_MEMORY` × runner count.
+Any `runner-N` without a `GITHUB_URL_N` uses `GITHUB_URL`. To move a runner to
+a different target, change `.env` and run `./compose.sh up -d`; the recreate
+sends `SIGTERM`, which deregisters it from the old target first. Raising
+`RUNNER_COUNT` puts the new runners on `GITHUB_URL` unless you also add their
+overrides.
 
 ## How a runner starts
 
@@ -195,16 +234,19 @@ docker compose logs -f runner-1          # one runner
 docker compose logs -f cache-cleanup     # prune activity
 ```
 
-**Add another runner** (the stack ships with five, `runner-1` … `runner-5`)
+**Change the number of runners** — set `RUNNER_COUNT` in `.env`, then
 
-1. Copy the `dind-5` and `runner-5` service blocks, bumping every `5` to `6` -
-   including `network_mode: "service:dind-6"`, `RUNNER_NAME`, and the
-   `GITHUB_URL_6` / `GITHUB_PAT_6` overrides.
-2. Add `work-6`, `tools-6`, `externals-6`, `dind-data-6` to the `volumes:` block.
-3. In `cache-cleanup`: add `tools-6:/caches/6` to its volumes and `/caches/6` to
-   `TOOL_CACHE_DIRS`.
-4. Append `tcp://dind-6:2375` to `DIND_HOSTS` in `.env`.
-5. `docker compose up -d`
+```bash
+./compose.sh up -d
+```
+
+New `runner-N`/`dind-N` pairs start alongside the running ones, which are left
+alone. Scaling down removes the runners above the count (with
+`COMPOSE_REMOVE_ORPHANS=true`); each deregisters on `SIGTERM`, killing a job in
+progress, so drain first if that matters. Their volumes stay behind and are not
+removed by `docker compose down -v` either, because the file no longer declares
+them: `docker volume ls` and `docker volume rm <project>_work-6 ...` to reclaim
+the space.
 
 Each runner costs roughly 600 MB of externals plus its own image store, so plan
 disk before scaling much further.
@@ -258,10 +300,11 @@ host, so build tools size their parallelism to the entire machine in every
 runner at once - on a 32-core box that is `cargo -j32` five times over, which
 exhausts RAM and gets build processes killed.
 
-Memory is a **hard cap per runner**: `runner count x RUNNER_MEMORY` should fit
-in host RAM with headroom, or the kernel kills build processes under load. Five
-runners at the 16 GB default wants 80 GB if they are all busy. Size the limits
-to the host, or run fewer runners.
+Memory is a **hard cap per runner**: `RUNNER_COUNT x RUNNER_MEMORY`, summed
+over every copy of this directory on the host, should fit in host RAM with
+headroom, or the kernel kills build processes under load. Five runners at the
+16 GB default wants 80 GB if they are all busy. Size the limits to the host, or
+lower `RUNNER_COUNT`.
 
 **Cargo follows the CPU limit automatically** - Rust's `available_parallelism`
 honours the cgroup quota. But `nproc` does **not**: it reports host cores
